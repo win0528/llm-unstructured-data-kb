@@ -15,6 +15,8 @@ from .embedding import (
 from .onnx_embedding import OnnxEmbedder
 from .vector_store import VectorStore
 from .context_budget import estimate_tokens, pack_hits, describe_packing
+from .context_layers import LayeredContext
+from .ingest_errors import IngestError, ErrorKind, classify, ADVICE
 from .quality import QualityStats
 from .elements import (
     ElementType, Element, Title, Heading, Paragraph, 
@@ -43,6 +45,11 @@ __all__ = [
     'estimate_tokens',
     'pack_hits',
     'describe_packing',
+    'LayeredContext',
+    'IngestError',
+    'ErrorKind',
+    'classify',
+    'ADVICE',
     'QualityStats',
     # 文档元素模型
     'ElementType',

@@ -140,7 +140,14 @@ class IngestState:
             "last_run_id": self.run_id,
         })
 
-    def mark_failed(self, filename: str, error: str) -> None:
+    def mark_failed(
+        self,
+        filename: str,
+        error: str,
+        kind: Optional[str] = None,
+        retryable: Optional[bool] = None,
+    ) -> None:
+        """记录失败。kind / retryable 用于事后归因：是数据问题还是环境问题。"""
         e = self.data["files"].setdefault(filename, {})
         e.update({
             "status": "failed",
@@ -148,6 +155,10 @@ class IngestState:
             "error": error[:500],
             "last_run_id": self.run_id,
         })
+        if kind:
+            e["error_kind"] = kind
+        if retryable is not None:
+            e["retryable"] = bool(retryable)
 
     # ------------------------------------------------------------------ #
     # 汇总

@@ -38,27 +38,46 @@ from utils import (  # noqa: E402
     get_embedder, VectorStore, audit,
 )
 from utils.ingest_state import IngestState, file_hash  # noqa: E402
+from utils.ingest_errors import (  # noqa: E402
+    IngestError, ErrorKind, classify, describe, ADVICE,
+)
 
 SUPPORTED_SUFFIX = {".pdf", ".docx", ".doc", ".txt", ".md", ".html", ".htm", ".csv", ".json"}
 DEFAULT_STATE_FILE = VECTOR_DB_DIR / "ingest_state.json"
 
 
-def process_one(file_path: Path, parser, cleaner, normalizer, chunker, embedder, store) -> dict:
-    """处理单个文件：解析 -> 清洗 -> 标准化 -> 分块 -> 向量化 -> 入库。"""
-    parsed = parser.parse_file(str(file_path))
-    text = parsed["text"]
-    if not text.strip():
-        raise ValueError("文档内容为空")
+def process_one(file_path: Path, parser, cleaner, normalizer, chunker, embedder, store,
+                batch_size: int = 32) -> dict:
+    """
+    处理单个文件：解析 -> 清洗 -> 标准化 -> 分块 -> 向量化 -> 入库。
 
+    入库分批写入；任一批失败则回滚本文件已写入的块，保证「一个文件要么全进、
+    要么不留痕」，不给知识库留残缺数据。
+    """
+    # 1) 解析：文件本身的问题，重试无意义
+    try:
+        parsed = parser.parse_file(str(file_path))
+    except Exception as e:
+        raise IngestError(ErrorKind.PARSE, f"解析失败: {e}", e) from e
+
+    text = parsed.get("text") or ""
+    if not text.strip():
+        raise IngestError(ErrorKind.EMPTY, "文档内容为空")
+
+    # 2) 清洗 / 标准化 / 分块：数据本身的问题，同样不重试
     text = cleaner.clean(text)["text"]
     text = normalizer.process(text)["text"]
-
     chunks = chunker.chunk(text, parsed.get("metadata") or {})
     if not chunks:
-        raise ValueError("分块后无有效内容")
+        raise IngestError(ErrorKind.EMPTY, "分块后无有效内容")
 
     chunk_texts = [c["text"] for c in chunks]
-    vectors = [r["embedding"] for r in embedder.embed_texts(chunk_texts)]
+
+    # 3) 向量化：环境问题（内存 / 模型异常），可重试
+    try:
+        vectors = [r["embedding"] for r in embedder.embed_texts(chunk_texts)]
+    except Exception as e:
+        raise IngestError(ErrorKind.EMBED, f"向量化失败: {e}", e) from e
 
     metas = [{
         "source": file_path.name,
@@ -69,11 +88,33 @@ def process_one(file_path: Path, parser, cleaner, normalizer, chunker, embedder,
     } for i in range(len(chunks))]
     ids = [f"{file_path.stem}_chunk_{i}" for i in range(len(chunks))]
 
-    result = store.add_documents(chunk_texts, vectors, metas, ids)
-    if "error" in result:
-        raise RuntimeError(f"入库失败: {result['error']}")
+    # 4) 分批入库 + 失败回滚
+    step = max(1, batch_size)
+    written: list = []
+    added = 0
+    try:
+        for start in range(0, len(ids), step):
+            sl = slice(start, start + step)
+            result = store.add_documents(chunk_texts[sl], vectors[sl], metas[sl], ids[sl])
+            if "error" in result:
+                raise IngestError(ErrorKind.STORE, f"入库失败: {result['error']}")
+            added += int(result.get("added") or 0)
+            written.extend(ids[sl])
+    except Exception as e:
+        if written:
+            try:
+                removed = store.delete_documents(written)
+                print(f"        已回滚 {removed} 块（该文件写入中途失败，不留残缺数据）")
+            except Exception as rollback_err:
+                print(f"        回滚失败: {rollback_err}")
+                print(f"        残留 {len(written)} 块需手工清理: {written[:5]}...")
+        if isinstance(e, IngestError):
+            raise
+        kind, _ = classify(e)
+        raise IngestError(kind, f"入库失败: {e}", e) from e
 
-    return {"chunks": len(chunks), "chars": len(text), "added": result.get("added", 0)}
+    return {"chunks": len(chunks), "chars": len(text), "added": added,
+            "batches": (len(ids) + step - 1) // step}
 
 
 def main() -> int:
@@ -204,7 +245,6 @@ def main() -> int:
             continue
 
         state.mark_pending(f.name, digest)
-        last_error = None
         for attempt in range(1, max(1, args.retry) + 1):
             state.mark_started(f.name, digest)
             try:
@@ -216,16 +256,29 @@ def main() -> int:
                       f"{'（第 %d 次尝试成功）' % attempt if attempt > 1 else ''}")
                 break
             except Exception as e:
-                last_error = e
-                if attempt < max(1, args.retry):
-                    print(f"{tag}  ! 第 {attempt} 次失败，{2 * attempt}s 后重试: {e}")
-                    time.sleep(2 * attempt)
-                else:
-                    state.mark_failed(f.name, f"{type(e).__name__}: {e}")
+                kind, retryable = classify(e)
+
+                # 数据本身的问题（格式坏、内容空）：重试没有意义，直接判失败
+                if not retryable:
+                    state.mark_failed(f.name, describe(e), kind=kind.value, retryable=False)
                     state.save()
                     failed += 1
                     failed_names.append(f.name)
-                    print(f"{tag}  ✗ 失败（已尝试 {attempt} 次）: {e}")
+                    print(f"{tag}  ✗ 失败（{kind.value}，不重试）: {e}")
+                    print(f"        建议: {ADVICE.get(kind, '')}")
+                    break
+
+                if attempt < max(1, args.retry):
+                    print(f"{tag}  ! 第 {attempt} 次失败（{kind.value}，可重试），"
+                          f"{2 * attempt}s 后重试: {e}")
+                    time.sleep(2 * attempt)
+                else:
+                    state.mark_failed(f.name, describe(e), kind=kind.value, retryable=True)
+                    state.save()
+                    failed += 1
+                    failed_names.append(f.name)
+                    print(f"{tag}  ✗ 失败（{kind.value}，已尝试 {attempt} 次）: {e}")
+                    print(f"        建议: {ADVICE.get(kind, '')}")
 
     if not args.dry_run:
         state.save()
