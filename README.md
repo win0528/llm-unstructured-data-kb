@@ -163,6 +163,8 @@ python app.py
 │   ├── vector_store.py    # 向量库（faiss / numpy / chroma 可插拔后端）
 │   ├── context_budget.py  # 上下文预算：按 token 装填检索结果，返回成本统计
 │   ├── ingest_state.py    # 入库任务状态：文件 hash、状态流转、run_id，原子写入
+│   ├── registry.py        # 能力注册表：向量器的注册 / 版本 / 依赖 / probe
+│   ├── audit.py           # 操作审计：破坏性动作留痕，写失败不阻断业务
 │   ├── quality.py         # 质量统计
 │   └── logger.py          # 日志
 ├── eval/
@@ -173,6 +175,9 @@ python app.py
 │   ├── test_vector_store.py    # 向量库自测：落盘重载、后端一致性、upsert、删除、清空
 │   ├── test_onnx_embedder.py   # ONNX 向量器自测（依赖缺失自动跳过）
 │   ├── test_context_budget.py  # 上下文预算自测：不超预算、截断/丢弃、顺序保持
+│   ├── test_ingest_state.py    # 任务状态自测：hash、状态流转、原子写、损坏恢复
+│   ├── test_registry.py        # 能力注册表自测：注册/重复保护/依赖/probe
+│   ├── test_audit.py           # 操作审计自测：留痕、可关闭、写失败不阻断
 │   └── test_app_smoke.py       # 界面冒烟测试：无头渲染全部 5 个页面
 ├── main.py                # 命令行处理入口（一次性全量）
 ├── ingest.py              # 可恢复入库管线（任务状态 + 断点续跑 + 失败重试）
@@ -299,6 +304,85 @@ python ingest.py --rebuild                # 清空库与状态，全量重来
 
 > 顺带一个已知行为：清洗后不足 `min_chunk_length`（50 字符）的文档会被分块器整篇丢弃，
 > 报「分块后无有效内容」。短配置类 JSON 容易踩到。
+
+## 能力注册表
+
+原来三种向量器写死在 `get_embedder` 的 if/elif 里：加一个实现要改门面、依赖检查散落各处、
+也没法回答"现在有哪些能力可用"。现在改成注册表 —— **能力自描述，门面只负责选**。
+
+```python
+from utils import EMBEDDER_REGISTRY, get_embedder
+
+print(EMBEDDER_REGISTRY.render_table())
+```
+
+```
+名称    版本     依赖                      状态    说明
+--------------------------------------------------------------
+mock   2.0     -                        可用    离线哈希向量器（零依赖，只做字面 n-gram 匹配）
+onnx   1.0     onnxruntime, tokenizers  可用    ONNX 轻量向量器（真实语义，约 150MB）
+st     1.0     sentence_transformers    可用    sentence-transformers（需要 torch，约 2.5GB）
+```
+
+**注册一个新能力**：加个装饰器就行，不用动 `get_embedder`。
+
+```python
+from utils.registry import EMBEDDER_REGISTRY
+
+@EMBEDDER_REGISTRY.register("my_embedder", version="1.0",
+                            requires=("some_lib",), description="...")
+def _create(**kwargs):
+    return MyEmbedder(**kwargs)
+```
+
+三个关键设计：
+
+- **依赖声明 + 自动检查**：`requires=("onnxruntime",)`，缺了会给出 `pip install` 提示，
+  而不是等到 `ImportError` 才发现
+- **probe 钩子**：区分「依赖装了」和「真能用」—— ONNX 的依赖齐了不代表模型下载了，
+  probe 会额外检查模型文件
+- **`auto` 只做选择**：按 `AUTO_ENGINE_ORDER = ("onnx", "st")` 取第一个真正 ready 的，
+  选择策略留在门面，注册表只管登记
+
+## 操作审计与危险动作确认
+
+清空知识库、批量删除这类动作不可逆，出了问题要能查"谁在什么时候干了什么"。
+
+**自动留痕**：`VectorStore.reset()` / `delete_documents()` 会自动往
+`vector_db/audit.jsonl` 追加记录，`main.py`、`ingest.py`、Web 界面里的清空按钮全都覆盖。
+
+```bash
+python ingest.py --audit 5      # 查看最近 5 条
+```
+
+```
+审计日志: 1 条  最近 2026-12-09T04:41:29  路径 ...\vector_db\audit.jsonl
+按动作: reset=1
+最近 1 条:
+  2026-12-09T04:41:29  reset    knowledge_base       清空 7 条
+```
+
+单条记录长这样：
+
+```json
+{"ts": "2026-12-09T04:41:29", "action": "reset", "target": "knowledge_base",
+ "detail": "清空 7 条", "actor": "刘长春", "result": "ok", "backend": "faiss", "count": 7}
+```
+
+**危险动作确认**：`ingest.py --rebuild` 会清空整库，非 `--yes` 时必须人工确认；
+非交互环境下拿不到确认就取消（退出码 1），不会静默清库。
+
+```bash
+$ python ingest.py --rebuild
+警告: --rebuild 会清空向量库（当前 7 条）与任务状态，不可撤销。
+确认继续？输入 yes 回车：
+```
+
+两个设计原则：
+
+- **审计是旁路，写失败不阻断业务** —— 如果因为"日志盘满了"导致删不掉数据，那是本末倒置
+- **追加写、单行 JSON** —— 崩溃最多丢最后一行，不会毁掉整个文件；
+  读的时候坏行自动跳过
 
 ## 检索质量评测与回归
 
@@ -431,6 +515,8 @@ python tests/test_vector_store.py    # 向量库核心逻辑（不需要模型�
 python tests/test_onnx_embedder.py   # ONNX 向量器（依赖/模型缺失会自动跳过）
 python tests/test_context_budget.py  # 上下文预算：不超限、截断/丢弃、顺序保持
 python tests/test_ingest_state.py    # 任务状态：hash、状态流转、原子写、损坏恢复
+python tests/test_registry.py        # 能力注册表：注册/重复保护/依赖/probe
+python tests/test_audit.py           # 操作审计：留痕、可关闭、写失败不阻断
 python tests/test_app_smoke.py       # Web 界面无头冒烟
 ```
 

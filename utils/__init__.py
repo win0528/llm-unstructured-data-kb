@@ -4,6 +4,8 @@
 """
 
 from .parser import DocumentParser
+from .registry import EMBEDDER_REGISTRY, Registry, Capability
+from . import audit
 from .clean import TextCleaner, TextNormalizer, LanguageDetector, TextQualityScorer
 from .chunker import TextChunker
 from .embedding import (
@@ -21,6 +23,10 @@ from .elements import (
 
 __all__ = [
     'DocumentParser',
+    'EMBEDDER_REGISTRY',
+    'Registry',
+    'Capability',
+    'audit',
     'TextCleaner',
     'TextNormalizer',
     'LanguageDetector',

@@ -29,11 +29,17 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
+
+from .audit import log as audit_log
+
+# 配置日志
+logger = logging.getLogger(__name__)
 
 MANIFEST_VERSION = 2
 SUPPORTED_BACKENDS = ("auto", "faiss", "numpy", "chroma")
@@ -463,12 +469,14 @@ class VectorStore:
         }
 
     def delete_documents(self, ids: Iterable[str], save: bool = True) -> int:
-        """按 id 删除，返回实际删除条数。"""
+        """按 id 删除，返回实际删除条数。破坏性操作会写入审计日志。"""
         if self.backend == "chroma":
             id_list = [str(i) for i in ids]
             if not id_list:
                 return 0
             self.collection.delete(ids=id_list)
+            audit_log("delete", target=self.collection_name,
+                      detail=f"删除 {len(id_list)} 条", backend="chroma", ids=id_list)
             return len(id_list)
 
         targets = {str(i) for i in ids} & set(self._int_by_id)
@@ -497,10 +505,17 @@ class VectorStore:
 
         if save:
             self.save()
+        audit_log("delete", target=self.collection_name,
+                  detail=f"删除 {len(targets)} 条", backend=self.backend, ids=sorted(targets))
         return len(targets)
 
     def reset(self, remove_index_file: bool = True) -> None:
-        """清空整个集合（含磁盘文件）。"""
+        """清空整个集合（含磁盘文件）。破坏性操作会写入审计日志。"""
+        try:
+            before = self.count()
+        except Exception:
+            before = -1
+
         if self.backend == "chroma":
             try:
                 self.client.delete_collection(self.collection_name)
@@ -509,6 +524,9 @@ class VectorStore:
             self.collection = self.client.get_or_create_collection(
                 name=self.collection_name, metadata={"hnsw:space": "cosine"}
             )
+            audit_log("reset", target=self.collection_name,
+                      detail=f"清空 {before} 条" if before >= 0 else "清空集合",
+                      backend="chroma", count=before)
             return
 
         self._matrix = np.empty((0, 0), dtype=np.float32)
@@ -525,6 +543,9 @@ class VectorStore:
             safe_unlink(self.index_path)
         # 直接改写为空状态文件，不依赖删除
         self.save()
+        audit_log("reset", target=self.collection_name,
+                  detail=f"清空 {before} 条" if before >= 0 else "清空集合",
+                  backend=self.backend, count=before)
 
     # ------------------------------------------------------------------ #
     # 检索

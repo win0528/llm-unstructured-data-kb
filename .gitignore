@@ -53,10 +53,13 @@ models/
 .workbuddy/
 .issues/
 
-# 向量/索引二进制兜底（对应目录已忽略，这里再挡一层）
+# Vector/index binary fallback (dirs above are already ignored, this is a second guard)
 *.npy
 *.onnx
 *.index
+
+# 评测报告存档（生成物）
+eval/reports/
 
 # OS
 .DS_Store

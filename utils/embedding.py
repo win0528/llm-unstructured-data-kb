@@ -23,9 +23,15 @@ import hashlib
 import math
 import os
 import sys
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .registry import EMBEDDER_REGISTRY
+
+# 配置日志
+logger = logging.getLogger(__name__)
 
 
 def apply_hf_mirror() -> str:
@@ -230,17 +236,6 @@ class HashingEmbedder(MockEmbedder):
     """``MockEmbedder`` 的语义化别名，推荐在新代码中使用这个名字。"""
 
 
-def _onnx_deps_ready() -> bool:
-    """onnxruntime 与 tokenizers 是否都可导入。"""
-    try:
-        import onnxruntime  # noqa: F401
-        from tokenizers import Tokenizer  # noqa: F401
-
-        return True
-    except Exception:
-        return False
-
-
 def _config_defaults() -> Dict[str, Any]:
     """从 config 读取默认值；读不到就退回内置默认，保证模块可独立使用。"""
     try:
@@ -263,6 +258,83 @@ def _config_defaults() -> Dict[str, Any]:
         }
 
 
+# ---------------------------------------------------------------------- #
+# 能力注册（对应痛点 3.1：注册 / 版本 / 依赖的统一入口）
+# ---------------------------------------------------------------------- #
+def _onnx_probe(model_dir: Optional[str] = None) -> bool:
+    """ONNX 光装依赖不够，模型文件也得在。"""
+    from .onnx_embedding import OnnxEmbedder, DEFAULT_MODEL_DIR
+
+    return not OnnxEmbedder(model_dir=model_dir or DEFAULT_MODEL_DIR).missing_files()
+
+
+@EMBEDDER_REGISTRY.register(
+    "mock",
+    version="2.0",
+    description="离线哈希向量器（零依赖，只做字面 n-gram 匹配，不懂同义词）",
+    tags=("offline", "zero-dep"),
+)
+def _create_mock(dimension: Optional[int] = None, **_kwargs):
+    return MockEmbedder(dimension=dimension or _config_defaults()["dimension"])
+
+
+@EMBEDDER_REGISTRY.register(
+    "st",
+    version="1.0",
+    requires=("sentence_transformers",),
+    description="sentence-transformers（真实语义，需要 torch，约 2.5GB）",
+    tags=("semantic", "heavy"),
+)
+def _create_st(model_name: Optional[str] = None, **_kwargs):
+    return TextEmbedder(model_name=model_name or _config_defaults()["model_name"])
+
+
+@EMBEDDER_REGISTRY.register(
+    "onnx",
+    version="1.0",
+    requires=("onnxruntime", "tokenizers"),
+    description="ONNX 轻量向量器（真实语义，约 150MB，不需要 torch）",
+    tags=("semantic", "light"),
+    probe=_onnx_probe,
+)
+def _create_onnx(model_dir: Optional[str] = None, **_kwargs):
+    from .onnx_embedding import OnnxEmbedder, DEFAULT_MODEL_DIR
+
+    defaults = _config_defaults()
+    onnx_cfg = dict(defaults["onnx"]) if defaults["onnx"] else {}
+    onnx_cfg.pop("model_dir", None)
+    return OnnxEmbedder(
+        model_dir=model_dir or defaults["onnx"].get("model_dir") or DEFAULT_MODEL_DIR,
+        **{k: v for k, v in onnx_cfg.items() if k in
+           ("max_length", "batch_size", "pooling", "query_instruction", "threads")},
+    )
+
+
+# auto 模式的优先顺序：轻量优先，重型兜底
+AUTO_ENGINE_ORDER = ("onnx", "st")
+
+
+def _engine_hint(engine: Optional[str] = None) -> str:
+    """生成可操作的排查提示，而不是只报一句"不可用"。"""
+    lines = []
+    if engine:
+        cap = EMBEDDER_REGISTRY.get(engine)
+        if cap:
+            missing = cap.missing_deps()
+            if missing:
+                lines.append(f"缺少依赖: {', '.join(missing)} -> pip install {' '.join(missing)}")
+            elif cap.probe is not None:
+                lines.append("依赖已装，但模型/配置未就绪 -> python download_model.py")
+            lines.append(f"该引擎: {cap.description}（v{cap.version}）")
+    else:
+        lines.append("ONNX 与 sentence-transformers 都不可用")
+        lines.append("  - ONNX: pip install onnxruntime tokenizers && python download_model.py")
+        lines.append("  - sentence-transformers: pip install sentence-transformers（含 torch）")
+    lines.append(f"已注册引擎: {', '.join(EMBEDDER_REGISTRY.names()) or '（无）'}")
+    lines.append("零依赖兜底: --engine mock")
+    return "\n        ".join(lines)
+
+
 def get_embedder(
     use_mock: bool = False,
     model_name: Optional[str] = None,
@@ -271,53 +343,42 @@ def get_embedder(
     model_dir: Optional[str] = None,
 ):
     """
-    按引擎创建向量器。
+    按引擎创建向量器（门面）。
 
-    engine:
-        ``mock``  离线哈希向量器（零依赖，同一文本结果稳定，但只做字面 n-gram 匹配）
-        ``onnx``  onnxruntime + tokenizers 跑 BGE（轻量，推荐）
-        ``st``    sentence-transformers（需要 torch）
-        ``auto``  ONNX 依赖与模型就绪就用 ONNX，否则退到 sentence-transformers
+    能力本身由 ``EMBEDDER_REGISTRY`` 注册，本函数只负责"选哪个"：
+        mock  离线哈希向量器（零依赖，字面匹配）
+        onnx  onnxruntime + tokenizers 跑 BGE（轻量，推荐）
+        st    sentence-transformers（需要 torch）
+        auto  按 AUTO_ENGINE_ORDER 取第一个"真正就绪"的（依赖齐 + 模型在）
 
     ``use_mock=True`` 等价于 ``engine="mock"``，保留以兼容旧调用。
     """
-    from .onnx_embedding import OnnxEmbedder, DEFAULT_MODEL_DIR
-
     defaults = _config_defaults()
     dimension = dimension or defaults["dimension"]
     model_name = model_name or defaults["model_name"]
 
     if use_mock:
         engine = "mock"
-    elif engine == "auto":
-        engine = defaults["engine"] or "auto"
+    engine = (engine or "").lower().strip()
+    if engine == "auto":
+        engine = (defaults["engine"] or "auto").lower().strip()
 
-    if engine == "mock":
-        return MockEmbedder(dimension=dimension)
+    kwargs = {"model_name": model_name, "dimension": dimension, "model_dir": model_dir}
 
-    if engine == "st":
-        return TextEmbedder(model_name=model_name)
+    # auto：逐个探测，第一个真正可用的胜出
+    if engine == "auto":
+        for name in AUTO_ENGINE_ORDER:
+            if EMBEDDER_REGISTRY.is_ready(name, model_dir=model_dir):
+                return EMBEDDER_REGISTRY.create(name, **kwargs)
+        raise RuntimeError("没有可用的向量器。\n        " + _engine_hint())
 
-    if engine in ("auto", "onnx"):
-        onnx_kwargs = dict(defaults["onnx"]) if defaults["onnx"] else {}
-        onnx_kwargs.pop("model_dir", None)
-        onnx_embedder = OnnxEmbedder(
-            model_dir=model_dir or defaults["onnx"].get("model_dir") or DEFAULT_MODEL_DIR,
-            **{k: v for k, v in onnx_kwargs.items() if k in
-               ("max_length", "batch_size", "pooling", "query_instruction", "threads")},
+    cap = EMBEDDER_REGISTRY.get(engine)
+    if cap is None:
+        raise ValueError(
+            f"未知的 engine: {engine!r}，可选: {', '.join(EMBEDDER_REGISTRY.names())}"
+            "（或 auto）"
         )
-        ready = _onnx_deps_ready() and not onnx_embedder.missing_files()
-        if engine == "onnx" and not ready:
-            raise RuntimeError(
-                f"指定了 engine='onnx' 但环境未就绪。\n"
-                f"        依赖: {'已装' if _onnx_deps_ready() else '缺 onnxruntime/tokenizers -> pip install onnxruntime tokenizers'}\n"
-                f"        模型: {'已就绪' if not onnx_embedder.missing_files() else '缺文件 -> python download_model.py'}\n"
-                f"        模型目录: {onnx_embedder.model_dir}\n"
-                f"        或者改用 --engine mock 走离线哈希向量器"
-            )
-        if ready:
-            return onnx_embedder
-        # auto 模式下 ONNX 没就绪，退到 sentence-transformers
-        return TextEmbedder(model_name=model_name)
+    if not cap.ready(model_dir=model_dir):
+        raise RuntimeError(f"engine='{engine}' 环境未就绪。\n        " + _engine_hint(engine))
 
-    raise ValueError(f"未知的 engine: {engine!r}，可选 auto / onnx / st / mock")
+    return EMBEDDER_REGISTRY.create(engine, **kwargs)

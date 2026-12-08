@@ -35,7 +35,7 @@ from config import (  # noqa: E402
 )
 from utils import (  # noqa: E402
     DocumentParser, TextCleaner, TextNormalizer, TextChunker,
-    get_embedder, VectorStore,
+    get_embedder, VectorStore, audit,
 )
 from utils.ingest_state import IngestState, file_hash  # noqa: E402
 
@@ -93,9 +93,17 @@ def main() -> int:
                     help="不用断点续跑（等价于 --force）")
     ap.add_argument("--rebuild", action="store_true", help="清空向量库与任务状态后全量重来")
     ap.add_argument("--dry-run", action="store_true", help="只列出会处理哪些文件，不动库")
+    ap.add_argument("--yes", "-y", action="store_true",
+                    help="跳过危险操作确认（--rebuild 会清空向量库）")
+    ap.add_argument("--audit", nargs="?", const=10, type=int, metavar="N",
+                    help="查看最近 N 条操作审计记录后退出（默认 10 条）")
     ap.add_argument("--state-file", default=str(DEFAULT_STATE_FILE),
                     help=f"任务状态文件，默认 {DEFAULT_STATE_FILE}")
     args = ap.parse_args()
+
+    if args.audit:
+        print(audit.render(args.audit))
+        return 0
 
     resume = args.resume and not args.force
 
@@ -127,6 +135,18 @@ def main() -> int:
         normalize=VECTOR_DB_CONFIG["normalize"],
     )
     if args.rebuild and not args.dry_run:
+        # 破坏性动作的人工确认（对应痛点 3.7：不可逆动作需人工确认）
+        existing = store.count()
+        if not args.yes and existing > 0:
+            print(f"警告: --rebuild 会清空向量库（当前 {existing} 条）与任务状态，不可撤销。")
+            try:
+                answer = input("确认继续？输入 yes 回车：").strip().lower()
+            except EOFError:
+                print("非交互环境未获得确认，已取消。确需执行请显式加 --yes。")
+                return 1
+            if answer != "yes":
+                print("已取消。")
+                return 1
         store.reset()
 
     # ---- 任务状态 ----
@@ -216,6 +236,9 @@ def main() -> int:
     print(f"汇总: 处理 {done} / 跳过 {skipped} / 失败 {failed}（共 {len(files)} 个文件）")
     print(f"向量库: {store.describe()}")
     print(f"任务状态: {state.path}")
+    _audit = audit.summary()
+    if _audit["total"]:
+        print(f"审计日志: 累计 {_audit['total']} 条 -> {_audit['path']}（--audit 查看）")
     if failed_names:
         print(f"失败文件: {', '.join(failed_names)}")
         print("处理建议: 排查上面每条错误后直接重跑本命令，已成功的文件会自动跳过")
