@@ -3,7 +3,11 @@
 基于语义和段落结构进行智能分块
 """
 import re
+import logging
 from typing import List, Dict, Any
+
+# 配置日志
+logger = logging.getLogger(__name__)
 
 
 class TextChunker:
@@ -11,13 +15,22 @@ class TextChunker:
     
     def __init__(
         self,
-        chunk_size: int = 800,
-        chunk_overlap: int = 150,
-        min_chunk_length: int = 50
+        chunk_size: int = None,
+        chunk_overlap: int = None,
+        min_chunk_length: int = None
     ):
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
-        self.min_chunk_length = min_chunk_length
+        # 从配置文件读取默认值
+        try:
+            from config import TEXT_CONFIG
+            self.chunk_size = chunk_size if chunk_size is not None else TEXT_CONFIG.get('max_chunk_length', 1024)
+            self.chunk_overlap = chunk_overlap if chunk_overlap is not None else TEXT_CONFIG.get('overlap', 50)
+            self.min_chunk_length = min_chunk_length if min_chunk_length is not None else TEXT_CONFIG.get('min_chunk_length', 50)
+        except Exception:
+            self.chunk_size = chunk_size if chunk_size is not None else 1024
+            self.chunk_overlap = chunk_overlap if chunk_overlap is not None else 50
+            self.min_chunk_length = min_chunk_length if min_chunk_length is not None else 50
+        
+        logger.debug(f"TextChunker 初始化: chunk_size={self.chunk_size}, overlap={self.chunk_overlap}, min_length={self.min_chunk_length}")
     
     def chunk(self, text: str, metadata: Dict[str, Any] = None) -> List[Dict[str, Any]]:
         """对文本进行智能分块"""

@@ -86,4 +86,12 @@ CLEAN_CONFIG = {
     "min_paragraph_length": 20,  # 最小段落长度
     "remove_special_chars": True,
     "normalize_whitespace": True,
+    "remove_duplicates": True,  # 去除重复段落
+}
+
+# 日志配置
+LOG_CONFIG = {
+    "level": "INFO",  # 日志级别: DEBUG, INFO, WARNING, ERROR, CRITICAL
+    "format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    "file": None,  # 日志文件路径，None 表示不写文件
 }

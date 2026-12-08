@@ -5,8 +5,12 @@
 import re
 import json
 import csv
+import logging
 from pathlib import Path
 from typing import Dict, Any, List
+
+# 配置日志
+logger = logging.getLogger(__name__)
 
 # pdfplumber / python-docx 采用惰性导入：只用 TXT/MD/JSON 时无需安装这两个重依赖，
 # 也让 `from utils import VectorStore` 这类用法不必背负可选依赖。
@@ -44,29 +48,34 @@ class DocumentParser:
     
     def parse_file(self, file_path: str) -> Dict[str, Any]:
         """解析单个文件"""
-        file_path = Path(file_path)
-        
-        if not file_path.exists():
-            raise FileNotFoundError(f"文件不存在: {file_path}")
-        
-        ext = file_path.suffix.lower()
-        
-        if ext not in self.SUPPORTED_FORMATS:
-            raise ValueError(f"不支持的文件格式: {ext}")
-        
-        parsers = {
-            '.pdf': self._parse_pdf,
-            '.docx': self._parse_docx,
-            '.doc': self._parse_docx,
-            '.txt': self._parse_txt,
-            '.md': self._parse_txt,
-            '.html': self._parse_html,
-            '.htm': self._parse_html,
-            '.csv': self._parse_csv,
-            '.json': self._parse_json,
-        }
-        
-        return parsers[ext](file_path)
+        try:
+            file_path = Path(file_path)
+            
+            if not file_path.exists():
+                raise FileNotFoundError(f"文件不存在: {file_path}")
+            
+            ext = file_path.suffix.lower()
+            
+            if ext not in self.SUPPORTED_FORMATS:
+                raise ValueError(f"不支持的文件格式: {ext}")
+            
+            parsers = {
+                '.pdf': self._parse_pdf,
+                '.docx': self._parse_docx,
+                '.doc': self._parse_docx,
+                '.txt': self._parse_txt,
+                '.md': self._parse_txt,
+                '.html': self._parse_html,
+                '.htm': self._parse_html,
+                '.csv': self._parse_csv,
+                '.json': self._parse_json,
+            }
+            
+            logger.info(f"解析文件: {file_path.name} (格式: {ext})")
+            return parsers[ext](file_path)
+        except Exception as e:
+            logger.error(f"解析文件失败 {file_path}: {e}")
+            raise
     
     def parse_directory(self, dir_path: str) -> List[Dict[str, Any]]:
         """批量解析目录下所有文件"""

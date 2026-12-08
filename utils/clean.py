@@ -3,15 +3,25 @@
 去除乱码、特殊符号、多余空行，统一编码，脱敏隐私信息
 """
 import re
+import logging
 from typing import Dict, Any, Tuple
+
+# 配置日志
+logger = logging.getLogger(__name__)
 
 
 class TextCleaner:
     """文本清洗器"""
     
-    def __init__(self, min_paragraph_length: int = 20, remove_duplicates: bool = True):
-        self.min_paragraph_length = min_paragraph_length
-        self.remove_duplicates = remove_duplicates
+    def __init__(self, min_paragraph_length: int = None, remove_duplicates: bool = None):
+        # 从配置文件读取默认值
+        try:
+            from config import CLEAN_CONFIG
+            self.min_paragraph_length = min_paragraph_length if min_paragraph_length is not None else CLEAN_CONFIG.get('min_paragraph_length', 20)
+            self.remove_duplicates = remove_duplicates if remove_duplicates is not None else CLEAN_CONFIG.get('remove_duplicates', True)
+        except Exception:
+            self.min_paragraph_length = min_paragraph_length if min_paragraph_length is not None else 20
+            self.remove_duplicates = remove_duplicates if remove_duplicates is not None else True
     
     def clean(self, text: str) -> Dict[str, Any]:
         """执行完整清洗流程"""
