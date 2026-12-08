@@ -21,7 +21,7 @@ from datetime import datetime
 from config import (
     VECTOR_DB_DIR, VECTOR_DB_CONFIG, MOCK_EMBEDDING_DIM, EMBEDDING_CONFIG, EMBEDDING_ENGINE
 )
-from utils import MockEmbedder, get_embedder, VectorStore
+from utils import MockEmbedder, get_embedder, VectorStore, pack_hits, describe_packing
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +33,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--query", "-q", type=str, default=None, help="查询内容")
     parser.add_argument("--interactive", "-i", action="store_true", help="进入交互式提问模式")
     parser.add_argument("--top_k", "-k", type=int, default=5, help="返回结果数，默认 5")
+    parser.add_argument(
+        "--token-budget",
+        "--token_budget",
+        dest="token_budget",
+        type=int,
+        default=None,
+        help="上下文 token 预算。设定后先多召回再按预算裁剪，并打印成本摘要",
+    )
     parser.add_argument(
         "--min_score",
         type=float,
@@ -125,35 +133,44 @@ def embed_query(embedder, query: str):
     return result["embedding"] if result else None
 
 
-def answer_once(store: VectorStore, embedder, query: str, top_k: int, min_score, snippet: int, as_json: bool):
+def answer_once(store: VectorStore, embedder, query: str, top_k: int, min_score,
+                snippet: int, as_json: bool, token_budget: int | None = None):
     embedding = embed_query(embedder, query)
     if embedding is None:
         return []
-    hits = store.search(embedding, n_results=top_k, min_score=min_score)
+
+    # 设了 token 预算就先多召回、再按预算裁剪（一次性塞满上下文是 3.3 的原始做法）
+    retrieve_k = max(top_k, 10) if token_budget else top_k
+    hits = store.search(embedding, n_results=retrieve_k, min_score=min_score)
+    packed = pack_hits(hits, token_budget) if token_budget else None
+    shown = packed["items"] if packed else hits
 
     if as_json:
-        print(json.dumps(
-            {
-                "query": query,
-                "backend": store.backend,
-                "count": len(hits),
-                "results": hits,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ))
-        return hits
+        payload = {
+            "query": query,
+            "backend": store.backend,
+            "count": len(shown),
+            "results": shown,
+        }
+        if packed:
+            payload["context_budget"] = {k: packed[k] for k in
+                                         ("used_tokens", "budget", "kept", "dropped",
+                                          "truncated", "utilization")}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return shown
 
-    if not hits:
+    if not shown:
         print("未找到相关结果。可能原因：知识库为空、min_score 阈值过高，"
               "或查询用的向量器与建库时不一致。")
-        return hits
+        return shown
 
     print(f"\n查询: {query}")
-    print(f"命中 {len(hits)} 条（后端 {store.backend}）")
-    format_hits(hits, snippet)
+    print(f"命中 {len(shown)} 条（后端 {store.backend}）")
+    if packed:
+        print(describe_packing(packed))
+    format_hits(shown, snippet)
     print()
-    return hits
+    return shown
 
 
 def interactive(store: VectorStore, embedder, args) -> None:
@@ -176,7 +193,8 @@ def interactive(store: VectorStore, embedder, args) -> None:
             except ValueError:
                 print("用法: :k 3")
             continue
-        answer_once(store, embedder, query, top_k, args.min_score, args.snippet, args.json)
+        answer_once(store, embedder, query, top_k, args.min_score, args.snippet, args.json,
+                    args.token_budget)
 
 
 def main() -> int:
@@ -231,7 +249,8 @@ def main() -> int:
         return 0
 
     hits = answer_once(
-        store, embedder, args.query, args.top_k, args.min_score, args.snippet, args.json
+        store, embedder, args.query, args.top_k, args.min_score, args.snippet, args.json,
+        args.token_budget,
     )
     return 0 if hits else 1
 

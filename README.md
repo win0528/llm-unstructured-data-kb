@@ -156,11 +156,17 @@ python app.py
 │   ├── embedding.py       # 向量器工厂 + 哈希向量器 + sentence-transformers 向量器
 │   ├── onnx_embedding.py  # ONNX 轻量向量器（onnxruntime + tokenizers，不需要 torch）
 │   ├── vector_store.py    # 向量库（faiss / numpy / chroma 可插拔后端）
+│   ├── context_budget.py  # 上下文预算：按 token 装填检索结果，返回成本统计
 │   ├── quality.py         # 质量统计
 │   └── logger.py          # 日志
+├── eval/
+│   ├── questions.json     # 固定评测集（17 条，含期望来源标注）
+│   ├── run_eval.py        # 检索质量评测与回归（hit@k / MRR / 拒答率 / 延迟）
+│   └── reports/           # 评测报告存档（--save 生成）
 ├── tests/
 │   ├── test_vector_store.py    # 向量库自测：落盘重载、后端一致性、upsert、删除、清空
 │   ├── test_onnx_embedder.py   # ONNX 向量器自测（依赖缺失自动跳过）
+│   ├── test_context_budget.py  # 上下文预算自测：不超预算、截断/丢弃、顺序保持
 │   └── test_app_smoke.py       # 界面冒烟测试：无头渲染全部 5 个页面
 ├── main.py                # 命令行处理入口
 ├── query.py               # 命令行检索入口
@@ -226,6 +232,79 @@ faiss 用的是 `IndexFlatIP` 暴力索引，索引本体就是 `vectors.npy`，
 因为正文和向量都落盘，**进程重启后知识库依旧可用**。两个后端可以互相读取同一份
 数据（用 `numpy` 打开 `faiss` 建的库也一样能检索），方便在没有 faiss 的环境里迁移。
 
+## 检索质量评测与回归
+
+判断"这次改动是变好还是变坏"，靠的是固定评测集，而不是重跑一遍看看结果像不像。
+
+```bash
+python eval/run_eval.py --rebuild                                # 从 data_raw 重建后评测
+python eval/run_eval.py --rebuild --engine mock                  # 换向量器
+python eval/run_eval.py --rebuild --sweep 192 256 384 512 1024   # 扫描分块参数
+python eval/run_eval.py --rebuild --compare mock onnx --save     # 横向对比并存档
+```
+
+**指标口径**：`hit@1` / `hit@k`（期望来源是否排在前面）、`MRR`（首个命中的排名倒数）、
+负样本拒答率（无关问题 top1 分数是否低于阈值）、p50 / p95 延迟。退出码可直接做 CI 门禁。
+
+评测集见 `eval/questions.json`，17 条覆盖四类：直接命中（8）、同义改写（5）、跨文档（2）、
+负样本（2）。每条标注期望来源文件。
+
+**实测数据**（本仓库 5 个示例文件，ONNX 向量器，k=5）：
+
+| 分块大小 | 块数 | hit@1 | hit@k | MRR |
+|---|---|---|---|---|
+| 1024（默认） | 7 | 0.733 | 0.933 | 0.811 |
+| 768 | 7 | 0.800 | 0.933 | 0.856 |
+| 512 | 10 | 0.800 | 0.933 | 0.867 |
+| **256** | 19 | **0.933** | 0.933 | **0.933** |
+| 192 | 25 | 0.933 | 0.933 | 0.933 |
+
+结论：本语料下 **256 字符最优**，hit@1 相比默认 1024 提升 20 个百分点。代价是块数从 7 涨到 19，
+单位检索成本上升 —— 用下面的 token 预算对冲。样本仅 5 个文件，换语料请重跑 `--sweep`，
+不要照搬这个数字。
+
+引擎对比（1024 分块）：
+
+| 向量器 | hit@1 | MRR | p95 延迟 |
+|---|---|---|---|
+| `mock` 哈希向量器 | 0.600 | 0.719 | 1.2ms |
+| `onnx` BGE | 0.733 | 0.806 | 7.3ms |
+
+哈希向量器的分数尺度偏低，"负样本拒答率"这项对它不适用，横向比较只看 hit@1 / MRR。
+
+## 上下文预算
+
+「一次性把检索片段全塞进上下文」是多数问答系统的默认做法，代价在长任务里被放大：
+token 成本随轮次上升，无关片段还会稀释关键约束。
+
+```bash
+python query.py -q "向量数据库用哪些距离度量方法" --token-budget 400
+```
+
+```
+命中 1 条（后端 faiss）
+上下文 1 段 / 400 tokens（预算 400，利用率 100%，截断 1 段，丢弃 6 段）
+```
+
+代码里同样可以直接用：
+
+```python
+from utils import pack_hits, describe_packing
+
+hits = store.search(emb, n_results=10)
+packed = pack_hits(hits, token_budget=2000)
+print(describe_packing(packed))     # 「上下文 3 段 / 1,842 tokens（预算 2,000，利用率 92%）」
+print(packed["context"])            # 拼好的上下文，可直接喂给模型
+```
+
+- 按相关性降序装填，装不下就**截断**（保留开头，信息密度最高）或**丢弃**，不整段硬塞
+- 每次返回 `used_tokens / budget / kept / dropped / truncated / utilization`，可写日志、上看板
+- token 计数可注入：`pack_hits(hits, 2000, count_tokens=my_tokenizer)`，默认走启发式估算
+- 设了预算时会先多召回（`max(k, 10)`）再裁剪，避免候选不够导致装不满
+
+实测：1024 分块下，400 tokens 只能装进 1 段、丢弃 6 段 —— 单位信息密度低是分块过大的直接后果，
+这也是把分块调到 256 的另一条依据。
+
 ## 配置说明
 
 编辑 `config.py` 可修改默认配置：
@@ -282,6 +361,7 @@ HF_CONFIG = {
 ```bash
 python tests/test_vector_store.py    # 向量库核心逻辑（不需要模型）
 python tests/test_onnx_embedder.py   # ONNX 向量器（依赖/模型缺失会自动跳过）
+python tests/test_context_budget.py  # 上下文预算：不超限、截断/丢弃、顺序保持
 python tests/test_app_smoke.py       # Web 界面无头冒烟
 ```
 

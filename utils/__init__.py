@@ -12,6 +12,7 @@ from .embedding import (
 )
 from .onnx_embedding import OnnxEmbedder
 from .vector_store import VectorStore
+from .context_budget import estimate_tokens, pack_hits, describe_packing
 from .quality import QualityStats
 from .elements import (
     ElementType, Element, Title, Heading, Paragraph, 
@@ -33,6 +34,9 @@ __all__ = [
     'apply_hf_mirror',
     'check_embedding_deps',
     'VectorStore',
+    'estimate_tokens',
+    'pack_hits',
+    'describe_packing',
     'QualityStats',
     # 文档元素模型
     'ElementType',

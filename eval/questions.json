@@ -1,0 +1,129 @@
+{
+  "name": "向量知识库检索质量评测集",
+  "version": 1,
+  "description": "固定的检索评测集。每条 case 标注期望命中的来源文件，用于自动化回归：任何一次分块参数、向量器、后端的改动，跑一遍就能知道是变好还是变坏。",
+  "corpus": "data_raw/ 下 5 个示例文件（ai_technology / data_preprocessing / project_info / test_data / vector_database）",
+  "default_k": 5,
+  "negative_threshold": 0.35,
+  "cases": [
+    {
+      "id": "d01",
+      "group": "direct",
+      "question": "什么是向量数据库",
+      "expected_sources": ["vector_database.md"],
+      "note": "定义类问题，直接命中"
+    },
+    {
+      "id": "d02",
+      "group": "direct",
+      "question": "向量数据库用哪些距离度量方法",
+      "expected_sources": ["vector_database.md"],
+      "note": "列举余弦 / 欧氏 / 内积"
+    },
+    {
+      "id": "d03",
+      "group": "direct",
+      "question": "ChromaDB 有什么特点",
+      "expected_sources": ["vector_database.md"],
+      "note": "具体产品特征"
+    },
+    {
+      "id": "d04",
+      "group": "direct",
+      "question": "Milvus 支持多大规模的向量检索",
+      "expected_sources": ["vector_database.md"],
+      "note": "十亿级 + 索引类型"
+    },
+    {
+      "id": "d05",
+      "group": "direct",
+      "question": "数据预处理的第一步是什么",
+      "expected_sources": ["data_preprocessing.txt"],
+      "note": "数据收集"
+    },
+    {
+      "id": "d06",
+      "group": "direct",
+      "question": "文本标准化包括哪些内容",
+      "expected_sources": ["data_preprocessing.txt"],
+      "note": "标点 / 数字 / 大小写 / 空白"
+    },
+    {
+      "id": "d07",
+      "group": "direct",
+      "question": "哪些信息需要做脱敏处理",
+      "expected_sources": ["data_preprocessing.txt"],
+      "note": "身份 / 联系 / 金融 / 位置"
+    },
+    {
+      "id": "d08",
+      "group": "direct",
+      "question": "常见的文本分块策略有哪些",
+      "expected_sources": ["data_preprocessing.txt"],
+      "note": "固定长度 / 语义 / 滑动窗口 / 递归"
+    },
+    {
+      "id": "p01",
+      "group": "paraphrase",
+      "question": "怎么把一篇很长的文章切成一段一段",
+      "expected_sources": ["data_preprocessing.txt"],
+      "note": "同义改写：分块。哈希向量器容易失败"
+    },
+    {
+      "id": "p02",
+      "group": "paraphrase",
+      "question": "高维向量做检索会遇到什么麻烦",
+      "expected_sources": ["vector_database.md"],
+      "note": "同义改写：维度灾难 / 索引效率"
+    },
+    {
+      "id": "p03",
+      "group": "paraphrase",
+      "question": "怎么保护用户隐私不被泄露",
+      "expected_sources": ["data_preprocessing.txt"],
+      "note": "同义改写：脱敏"
+    },
+    {
+      "id": "p04",
+      "group": "paraphrase",
+      "question": "机器是怎么理解人类语言的",
+      "expected_sources": ["ai_technology.txt"],
+      "note": "同义改写：深度学习 / 大模型"
+    },
+    {
+      "id": "p05",
+      "group": "paraphrase",
+      "question": "有没有适合中文的文本向量化模型",
+      "expected_sources": ["data_preprocessing.txt", "vector_database.md"],
+      "note": "两篇都提到 BGE / text2vec，任一命中即可"
+    },
+    {
+      "id": "c01",
+      "group": "cross",
+      "question": "RAG 的完整流程是怎样的",
+      "expected_sources": ["vector_database.md"],
+      "note": "六步链路"
+    },
+    {
+      "id": "c02",
+      "group": "cross",
+      "question": "这个数据预处理系统都有哪些功能模块",
+      "expected_sources": ["project_info.json"],
+      "note": "文档解析 / 文本清洗 / 隐私脱敏 / 智能分块"
+    },
+    {
+      "id": "n01",
+      "group": "negative",
+      "question": "今天上海天气怎么样",
+      "expected_sources": [],
+      "note": "负样本：库内无此信息，top1 分数应低于阈值"
+    },
+    {
+      "id": "n02",
+      "group": "negative",
+      "question": "红烧肉的家常做法",
+      "expected_sources": [],
+      "note": "负样本：完全无关领域"
+    }
+  ]
+}
