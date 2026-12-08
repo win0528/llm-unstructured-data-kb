@@ -91,6 +91,11 @@ python main.py --backend numpy           # 指定零依赖的 numpy 向量库后
 python main.py --dry_run                 # 只做清洗分块，不写向量库
 python main.py --chunk_size 800 --overlap 150 --model_name BAAI/bge-small-zh-v1.5
 
+# 3b. 可恢复入库（断点续跑，适合批量/中断后重来）
+python ingest.py                          # 跳过已完成且内容未变的文件
+python ingest.py --retry 3 --dry-run      # 先看计划，再定重试次数
+python ingest.py --rebuild                # 清空库与任务状态，全量重来
+
 # 4. 检索知识库
 python query.py --stats                          # 查看库状态、来源分布
 python query.py -q "什么是向量数据库" -k 3         # 单次检索（引擎必须与建库时一致）
@@ -157,6 +162,7 @@ python app.py
 │   ├── onnx_embedding.py  # ONNX 轻量向量器（onnxruntime + tokenizers，不需要 torch）
 │   ├── vector_store.py    # 向量库（faiss / numpy / chroma 可插拔后端）
 │   ├── context_budget.py  # 上下文预算：按 token 装填检索结果，返回成本统计
+│   ├── ingest_state.py    # 入库任务状态：文件 hash、状态流转、run_id，原子写入
 │   ├── quality.py         # 质量统计
 │   └── logger.py          # 日志
 ├── eval/
@@ -168,7 +174,8 @@ python app.py
 │   ├── test_onnx_embedder.py   # ONNX 向量器自测（依赖缺失自动跳过）
 │   ├── test_context_budget.py  # 上下文预算自测：不超预算、截断/丢弃、顺序保持
 │   └── test_app_smoke.py       # 界面冒烟测试：无头渲染全部 5 个页面
-├── main.py                # 命令行处理入口
+├── main.py                # 命令行处理入口（一次性全量）
+├── ingest.py              # 可恢复入库管线（任务状态 + 断点续跑 + 失败重试）
 ├── query.py               # 命令行检索入口
 ├── download_model.py      # ONNX 模型下载（hf-mirror + 断点续传 + 自动重试）
 ├── app.py                 # Streamlit Web 界面
@@ -231,6 +238,67 @@ faiss 用的是 `IndexFlatIP` 暴力索引，索引本体就是 `vectors.npy`，
 
 因为正文和向量都落盘，**进程重启后知识库依旧可用**。两个后端可以互相读取同一份
 数据（用 `numpy` 打开 `faiss` 建的库也一样能检索），方便在没有 faiss 的环境里迁移。
+
+## 可恢复入库管线
+
+`main.py` 适合一次跑完全量；**跑到一半断了**就麻烦 —— 它没有任务状态记录，只能整批重跑（虽然 upsert 幂等不会产生重复数据，但浪费时间，也说不清上次到底处理到哪）。
+
+`ingest.py` 解决这个场景：
+
+```bash
+python ingest.py                          # 断点续跑（默认）
+python ingest.py --force                  # 忽略已完成状态，全部重跑
+python ingest.py --retry 3                # 单文件最多尝试 3 次
+python ingest.py --dry-run                # 只列出会处理哪些文件，不动库
+python ingest.py --rebuild                # 清空库与状态，全量重来
+```
+
+**状态文件**：`vector_db/ingest_state.json`，逐文件记录
+
+```json
+{
+  "version": 1,
+  "last_run": { "run_id": "20261209_042703_a83946", "started_at": "..." },
+  "embedder_signature": "onnx-bge:bge-small-zh-v1.5-onnx:model:cls:512",
+  "files": {
+    "data_preprocessing.txt": {
+      "hash": "cd9bc332...",     // 内容 SHA-256 前 16 位
+      "status": "done",          // pending / running / done / failed
+      "chunks": 2, "chars": 1094,
+      "attempts": 1,
+      "started_at": "...", "finished_at": "...",
+      "last_run_id": "20261209_042703_a83946",
+      "error": null
+    }
+  }
+}
+```
+
+几个关键取舍：
+
+- **按内容 hash 判断变更，不看修改时间** —— mtime 会被拷贝、解压、`git checkout` 改掉，不可靠
+- **状态原子写入**（写 `.tmp` 再 `os.replace`）—— 进程在写状态时被杀，不会留下半个 JSON
+- **每成功一个文件就落盘** —— 不是全部跑完才写，中途被杀最多丢当前这一个
+- **失败只影响单个文件** —— 记录错误后继续处理其余文件，不中断整批
+- **状态文件损坏自动备份重建** —— 不会因为一个坏 JSON 让整批任务起不来
+
+**失败恢复实测**（本仓库真跑过一遍）：
+
+```
+# 1) 放一个损坏的 JSON，重跑
+[1/6] _fail_test.json  ✗ 失败（已尝试 2 次）: 分块后无有效内容
+汇总: 处理 0 / 跳过 5 / 失败 1     退出码 1
+
+# 2) 修好该文件，再次重跑
+[1/6] _fail_test.json  [重试] 上次失败: ValueError: 分块后无有效内容
+[1/6] _fail_test.json  ✓ 1 块 / 260 字符
+汇总: 处理 1 / 跳过 5 / 失败 0     退出码 0
+```
+
+有失败时退出码为 1，可直接接调度系统判断。
+
+> 顺带一个已知行为：清洗后不足 `min_chunk_length`（50 字符）的文档会被分块器整篇丢弃，
+> 报「分块后无有效内容」。短配置类 JSON 容易踩到。
 
 ## 检索质量评测与回归
 
@@ -362,6 +430,7 @@ HF_CONFIG = {
 python tests/test_vector_store.py    # 向量库核心逻辑（不需要模型）
 python tests/test_onnx_embedder.py   # ONNX 向量器（依赖/模型缺失会自动跳过）
 python tests/test_context_budget.py  # 上下文预算：不超限、截断/丢弃、顺序保持
+python tests/test_ingest_state.py    # 任务状态：hash、状态流转、原子写、损坏恢复
 python tests/test_app_smoke.py       # Web 界面无头冒烟
 ```
 
